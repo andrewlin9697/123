@@ -35,6 +35,9 @@ class WidgetImage {
 class WidgetStack {
   constructor() {
     this.children = [];
+    this.axis = "h"; // Scriptable 的 stack 預設是橫向
+    this.align = null;
+    this.padding = [0, 0, 0, 0];
   }
   addText(text) {
     const t = new WidgetText(text);
@@ -54,12 +57,12 @@ class WidgetStack {
   addSpacer(n) {
     this.children.push({ spacer: n === undefined ? null : n });
   }
-  layoutHorizontally() {}
-  layoutVertically() {}
-  centerAlignContent() {}
-  topAlignContent() {}
-  bottomAlignContent() {}
-  setPadding() {}
+  layoutHorizontally() { this.axis = "h"; }
+  layoutVertically() { this.axis = "v"; }
+  centerAlignContent() { this.align = "center"; }
+  topAlignContent() { this.align = "top"; }
+  bottomAlignContent() { this.align = "bottom"; }
+  setPadding(top, leading, bottom, trailing) { this.padding = [top, leading, bottom, trailing]; }
 }
 
 // 所有被 presentXxx() 預覽過的小工具（App 內預覽、示範畫面）
@@ -68,6 +71,7 @@ const presentedWidgets = [];
 class ListWidget extends WidgetStack {
   constructor() {
     super();
+    this.axis = "v";
     this.presented = null;
   }
   present(kind) { this.presented = kind; presentedWidgets.push(this); }
@@ -152,14 +156,17 @@ class DrawContext {
   setStrokeColor(c) { this.ops.push(["stroke", c]); }
   setLineWidth(w) { this.ops.push(["lineWidth", w]); }
   fillPath() { this.ops.push(["fillPath"]); }
+  fillRect(rect) { this.ops.push(["fillRect", rect]); }
   fillEllipse(rect) { this.ops.push(["fillEllipse", rect]); }
   strokeEllipse(rect) { this.ops.push(["strokeEllipse", rect]); }
   strokePath() { this.ops.push(["strokePath"]); }
   setTextAlignedCenter() {}
-  setTextColor() {}
-  setFont() {}
-  drawTextInRect(text) { this.texts.push(text); }
-  getImage() { return { kind: "image", texts: this.texts.slice(), ops: this.ops.length }; }
+  setTextColor(c) { this.ops.push(["textColor", c]); }
+  setFont(f) { this.ops.push(["font", f]); }
+  drawTextInRect(text, rect) { this.texts.push(text); this.ops.push(["text", text, rect]); }
+  getImage() {
+    return { kind: "image", texts: this.texts.slice(), ops: this.ops.length, drawing: this.ops.slice(), size: this.size };
+  }
 }
 
 // ---- 建立沙箱 ----
@@ -172,6 +179,7 @@ class DrawContext {
  * @param {function} [opts.handler] (url, headers) => { status, body } | throw
  * @param {object} [opts.config] Scriptable config
  * @param {object} [opts.args] Scriptable args
+ * @param {number[]} [opts.screen] 螢幕大小 [寬, 高]（預設 4.7 吋 375×667）
  */
 function createEnv(opts = {}) {
   const env = {
@@ -198,7 +206,7 @@ function createEnv(opts = {}) {
       this.response = null;
     }
     async loadString() {
-      env.requests.push({ url: this.url, headers: { ...this.headers } });
+      env.requests.push({ url: this.url, headers: { ...this.headers }, timeout: this.timeoutInterval });
       const res = await env.handler(this.url, this.headers);
       this.response = { statusCode: res.status };
       return res.body;
@@ -295,7 +303,12 @@ function createEnv(opts = {}) {
     URLScheme: { forRunningScript: () => "scriptable:///run/ClaudeUsage" },
     Safari: { open: (u) => { env.openedUrl = u; } },
     Pasteboard: { paste: () => opts.clipboard || "", copyString: (v) => { env.copied = v; } },
-    Device: { isUsingDarkAppearance: () => env.dark },
+    Device: {
+      isUsingDarkAppearance: () => env.dark,
+      isPhone: () => opts.isPhone !== false,
+      // 預設是 4.7 吋（iPhone SE／8）
+      screenSize: () => new Size(...(opts.screen || [375, 667]))
+    },
     Script: {
       setWidget: (w) => { env.setWidget = w; },
       setShortcutOutput: (v) => { env.shortcutOutput = v; },
@@ -320,7 +333,8 @@ function createEnv(opts = {}) {
 }
 
 // claude.ai 假伺服器：依路徑回傳 fixture。
-function fakeClaude({ usage = "usage-normal.json", orgs = "organizations.json", status = 200, fail } = {}) {
+// chats：聊天清單的回應內容（字串原樣回傳、其他轉成 JSON）、或 { status, body }、或函式（可以丟例外模擬斷線）。
+function fakeClaude({ usage = "usage-normal.json", orgs = "organizations.json", status = 200, fail, chats } = {}) {
   return (url, headers) => {
     if (fail) return fail(url, headers);
     if (!/sessionKey=sk-ant-sid01-/.test(headers.Cookie || "")) {
@@ -329,6 +343,11 @@ function fakeClaude({ usage = "usage-normal.json", orgs = "organizations.json", 
     if (url.endsWith("/api/organizations")) return { status: 200, body: fixture(orgs) };
     if (/\/api\/organizations\/[^/]+\/usage$/.test(url)) {
       return { status, body: typeof usage === "string" && usage.endsWith(".json") ? fixture(usage) : usage };
+    }
+    if (/\/api\/organizations\/[^/]+\/chat_conversations\?limit=30$/.test(url) && chats !== undefined) {
+      const res = typeof chats === "function" ? chats(url) : chats;
+      if (res && typeof res === "object" && "status" in res) return res;
+      return { status: 200, body: typeof res === "string" ? res : JSON.stringify(res) };
     }
     return { status: 404, body: "not found" };
   };
@@ -341,5 +360,5 @@ async function flush(times = 30) {
 
 module.exports = {
   createEnv, fakeClaude, fixture, collectTexts, collectImages, tableTitles, findRow, flush,
-  presentedWidgets, Color
+  presentedWidgets, Color, WidgetText, WidgetImage, WidgetStack
 };

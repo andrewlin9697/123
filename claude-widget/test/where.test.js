@@ -147,7 +147,7 @@ test("參數：可以混寫「7d 明細」", () => {
   assert.equal(api.parseParam("weekly"), "7d");
 });
 
-test("分類用量：已知欄位用中文標籤，沒看過的欄位也會顯示", () => {
+test("分類用量：沒看過的欄位也會顯示，分模型的不顯示，但原始欄位名稱照樣列在詳細頁", () => {
   const usage = api.normalizeUsage({
     five_hour: { utilization: 10 },
     seven_day: { utilization: 20 },
@@ -159,10 +159,10 @@ test("分類用量：已知欄位用中文標籤，沒看過的欄位也會顯�
     extra_usage: null
   });
   assert.deepEqual([...usage.models.map((m) => `${m.label} ${m.percent}`)],
-    ["Opus 每週 30", "Sonnet 每週 12", "design tools 每週 7"]);
+    ["design tools 每週 7"]);
   assert.deepEqual([...usage.fields],
     ["five_hour", "seven_day", "seven_day_design_tools", "seven_day_sonnet", "seven_day_opus", "some_flag"]);
-  assert.equal(api.windowLabel("five_hour_opus"), "opus 5 小時");
+  assert.equal(api.windowLabel("five_hour_design"), "design 5 小時");
 });
 
 // ---------------------------------------------------------------------------
@@ -185,11 +185,12 @@ test("中尺寸＋「明細」：有分類用量時，最下面改顯示分類",
   const body = JSON.stringify({
     five_hour: { utilization: 10, resets_at: "2026-10-19T08:00:00Z" },
     seven_day: { utilization: 18, resets_at: "2026-10-22T06:00:00Z" },
-    seven_day_opus: { utilization: 11, resets_at: "2026-10-22T06:00:00Z" },
-    seven_day_sonnet: { utilization: 5, resets_at: "2026-10-22T06:00:00Z" }
+    seven_day_oauth_apps: { utilization: 11, resets_at: "2026-10-22T06:00:00Z" },
+    seven_day_cowork: { utilization: 5, resets_at: "2026-10-22T06:00:00Z" },
+    seven_day_opus: { utilization: 9, resets_at: "2026-10-22T06:00:00Z" }
   });
   const texts = await run(widgetEnv("medium", "明細", { server: { usage: body } }));
-  assert.ok(texts.includes("Opus 每週 11%・Sonnet 每週 5%"));
+  assert.ok(texts.includes("Claude Code／App 每週 11%・Cowork 每週 5%"));
 });
 
 test("小尺寸＋「明細」：今天用了多少與七天長條", async () => {

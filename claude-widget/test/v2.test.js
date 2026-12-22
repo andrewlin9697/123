@@ -73,16 +73,21 @@ test("five_hour / seven_day 為 null（視窗還沒開始）視為 0%，不是�
   assert.equal(view.fiveHour.predictionShort, "");
 });
 
-test("解析模型別每週用量（Opus / Sonnet），沒有就略過", () => {
+test("分類用量：保留 Claude Code／Cowork 這類，分模型的（Opus / Sonnet）不收，null 略過", () => {
   const usage = api.normalizeUsage({
     five_hour: { utilization: 10, resets_at: "2026-10-19T08:00:00Z" },
     seven_day: { utilization: 20, resets_at: "2026-10-22T06:00:00Z" },
     seven_day_opus: { utilization: 33.3, resets_at: "2026-10-22T06:00:00Z" },
-    seven_day_sonnet: null
+    seven_day_sonnet: null,
+    seven_day_cowork: { utilization: 12.6, resets_at: "2026-10-22T06:00:00Z" },
+    seven_day_oauth_apps: null
   });
-  assert.equal(usage.models.length, 1);
-  assert.equal(usage.models[0].label, "Opus 每週");
-  assert.equal(usage.models[0].percent, 33);
+  assert.deepEqual([...usage.models.map((m) => `${m.label} ${m.percent}`)], ["Cowork 每週 13"]);
+  // 舊版快取裡存的分模型分項也不會再出現
+  const old = api.sanitizeState({ usage: {
+    fiveHour: { percent: 1 }, models: [{ label: "Opus 每週", percent: 33 }, { label: "Cowork 每週", percent: 5 }]
+  } });
+  assert.deepEqual([...old.usage.models.map((m) => m.label)], ["Cowork 每週"]);
 });
 
 test("用量節奏：比時間進度快／剛好／從容", () => {
@@ -209,9 +214,15 @@ test("記錄每週樣本約每 30 分鐘一筆，8 天內不會超過上限", ()
     s = api.recordSample(s, { percent: 10, resetAt: NOW + 9 * DAY }, t, 8 * DAY, 30 * MIN);
   }
   assert.ok(s.length > 300 && s.length <= 600, `樣本數 ${s.length}`);
+  // 台灣時間午夜前最後一筆會多留下來（每日用量才切得準），其餘都間隔 25 分鐘以上
+  const day = (t) => Math.floor((t + 8 * HOUR) / DAY);
+  let close = 0;
   for (let i = 1; i < s.length - 1; i++) {
-    assert.ok(s[i].t - s[i - 1].t >= 25 * MIN);
+    if (s[i].t - s[i - 1].t >= 25 * MIN) continue;
+    assert.notEqual(day(s[i].t), day(s[i + 1].t), "只有當天最後一筆可以間隔比較短");
+    close++;
   }
+  assert.ok(close <= 9, `間隔太短的有 ${close} 筆`);
 });
 
 // ---------------------------------------------------------------------------
@@ -307,7 +318,7 @@ test("登入失效：發一次通知，之後不重複", async () => {
   assert.equal(env.scheduled.length, 1);
 });
 
-test("大尺寸：雙圓環、5 小時趨勢、每日用量長條、額度條", async () => {
+test("大尺寸：大數字、5 小時趨勢、每日用量長條、額度條", async () => {
   const env = widgetEnv("large");
   let texts = await run(env);
   assert.ok(texts.includes("近 5 小時趨勢"));
@@ -340,7 +351,7 @@ test("從捷徑執行：輸出文字摘要", async () => {
   await run(env);
   assert.equal(
     env.shortcutOutput,
-    "Claude 用量：5 小時 42%（3 小時後重置，約 15:45 用完）；每週 18%（週四 14:00 重置）；使用量額度 $3.20 / $50.00"
+    "Claude 用量：5 小時 42%（3 小時後重置，約 15:45 用完）；每週 18%（週四 14:00 重置，重置前用不完）；使用量額度 $3.20 / $50.00"
   );
 });
 
@@ -360,7 +371,7 @@ test("App 詳細頁：顯示用量、節奏、操作；「立即更新」會重�
   assert.ok(titles.includes("使用量額度：$3.20 / $50.00（6%）"));
   assert.ok(titles.includes("🔄 立即更新"));
   assert.ok(titles.includes("🌐 打開 claude.ai 用量頁"));
-  assert.ok(titles.some((t) => t.startsWith("🔔 通知設定")));
+  assert.ok(titles.some((t) => t.startsWith("⚙️ 設定")));
   // 圓環圖片
   assert.ok(table.rows.some((r) => r.cells.filter((c) => c.type === "image").length === 2));
 
@@ -393,12 +404,12 @@ test("App 詳細頁：通知設定可切換、會存檔，關掉重置提醒會�
     { index: 0 }, // 重置提醒：有使用就提醒 → ≥ 50%（目前 42%，所以要取消）
     { index: -1 } // 完成
   );
-  findRow(table, "🔔 通知設定").onSelect();
+  findRow(table, "⚙️ 設定").onSelect();
   await flush();
   const saved = JSON.parse(env.files.get(SETTINGS));
   assert.equal(saved.alertPct, 90);
   assert.equal(saved.resetMinPct, 50);
-  assert.ok(tableTitles(table).includes("🔔 通知設定（高用量 90%）"));
+  assert.ok(tableTitles(table).includes("⚙️ 設定：通知、聊天估算（高用量 90%）"));
   assert.ok(env.removedPending.length > removedBefore);
   assert.equal(JSON.parse(env.files.get(CACHE)).notify.resetFor, null);
 });
@@ -436,20 +447,24 @@ test("首次設定精靈：可以先看示範畫面", async () => {
   const texts = collectTexts(demo);
   assert.ok(texts.includes("42%"));
   assert.ok(texts.includes("$3.20 / $50.00（6%）"));
+  // 示範資料也有聊天排行
+  assert.ok(texts.includes("微積分期末複習"));
+  assert.ok(texts.includes("約 +4%"));
   assert.equal(env.requests.length, 0);
   assert.equal(env.keychain.size, 0);
 });
 
-test("模型別用量出現在大尺寸與詳細頁", async () => {
-  const body = JSON.stringify({
-    five_hour: { utilization: 10, resets_at: "2026-10-19T08:00:00Z" },
-    seven_day: { utilization: 20, resets_at: "2026-10-22T06:00:00Z" },
-    seven_day_opus: { utilization: 64, resets_at: "2026-10-22T06:00:00Z" }
-  });
-  const texts = await run(widgetEnv("large", { server: { usage: body } }));
-  assert.ok(texts.includes("Opus 每週"));
-  assert.ok(texts.includes("64%"));
-  assert.ok(texts.includes("未開啟"));
+test("App 預覽：可以看參數 B 的中尺寸", async () => {
+  const env = createEnv({ now: NOW, keychain: { [KEYS.session]: KEY }, handler: fakeClaude(), alerts: [] });
+  await run(env);
+  const count = presentedWidgets.length;
+  env.alertScript.push({ index: 3 });
+  findRow(env.presentedTable, "👀 預覽").onSelect();
+  await flush();
+  assert.equal(presentedWidgets.length, count + 1);
+  const shown = presentedWidgets[count];
+  assert.equal(shown.presented, "medium");
+  assert.deepEqual(collectTexts(shown).slice(2, 5), ["5 小時", "3時00分後重置", "42%"]);
 });
 
 test("medium 在視窗都還沒開始時顯示 0% 與「未計時」", async () => {

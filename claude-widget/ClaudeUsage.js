@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: orange; icon-glyph: tachometer-alt;
 
-// Claude 用量小工具（iOS Scriptable）v2
+// Claude 用量小工具（iOS Scriptable）v2.3
 //
 // 第一次請在 Scriptable App 內執行，依照精靈貼上 claude.ai 的 sessionKey。
 // 金鑰只會存在本機的 Scriptable Keychain，並且只會送到 claude.ai。
@@ -10,6 +10,7 @@
 // 小工具參數：
 //   （空白）或 5h  → 主要顯示 5 小時用量
 //   7d             → 主要顯示每週用量
+//   B              → 中尺寸換成樣式 B：兩個大數字＋一條彩色比例條（留空是樣式 A：雙圓環＋聊天排行）
 //   明細           → 顯示「用量花在哪」：每天用了多少、集中在哪個時段（小／中／鎖定畫面長條、單行）
 //
 // 支援尺寸：主畫面小／中／大，鎖定畫面圓環／長條／單行；也可從「捷徑」執行取得文字摘要。
@@ -36,6 +37,8 @@ const REFRESH_MS = 5 * MINUTE;
 const BACKOFF_MS = 15 * MINUTE;
 // 小工具執行時間有限，兩次請求加起來要留餘裕。
 const REQUEST_TIMEOUT_S = 10;
+// 聊天清單只是輔助資料，等不到就算了，不能拖垮小工具。
+const CHAT_TIMEOUT_S = 6;
 // 同時放好幾個小工具時，一分鐘內只打一次 API，其餘共用快取。
 const MIN_FETCH_MS = MINUTE;
 const LOCK_MS = 25 * 1000;
@@ -70,8 +73,6 @@ const ALERT_CHOICES = [70, 80, 90, 0];
 
 // claude.ai 另外回傳的分類用量。沒列在這裡的欄位也會顯示（用欄位名稱當標籤）。
 const KNOWN_WINDOWS = {
-  seven_day_opus: "Opus 每週",
-  seven_day_sonnet: "Sonnet 每週",
   seven_day_oauth_apps: "Claude Code／App 每週",
   seven_day_cowork: "Cowork 每週"
 };
@@ -79,20 +80,22 @@ const MAIN_FIELDS = ["five_hour", "seven_day", "extra_usage"];
 const MAX_CATEGORIES = 6;
 // 一天分成四個時段（台灣時間），每段 6 小時。
 const PERIODS = ["凌晨", "上午", "下午", "晚上"];
+// claude.ai 會另外回傳各模型的用量（例如 seven_day_opus），小工具不顯示分模型的分項。
+const MODEL_NAME = /opus|sonnet|haiku|fable|model/i;
 // 「用太快提早通知」：照目前速度會比重置早多久用完、而且至少用了幾 % 才提醒，避免剛開始就亂叫。
 const PACE_ALERT = {
-  fiveHour: { lengthMs: 5 * 60 * 60 * 1000, minPct: 20, minEarlyMs: 30 * 60 * 1000 },
-  sevenDay: { lengthMs: 7 * 24 * 60 * 60 * 1000, minPct: 25, minEarlyMs: 12 * 60 * 60 * 1000 }
+  fiveHour: { lengthMs: FIVE_HOURS, minPct: 20, minEarlyMs: 30 * MINUTE },
+  sevenDay: { lengthMs: SEVEN_DAYS, minPct: 25, minEarlyMs: 12 * HOUR }
 };
 // 「每個聊天吃掉多少額度」估算：每次更新時看每週用量漲了多少、這段時間哪幾個聊天有更新，
 // 就把漲的量平分給那些聊天。claude.ai 沒有提供真正的逐聊天用量，所以這是估計值。
-const CHAT_OTHER = "_other";
+const CHAT_LIST_LIMIT = 30;
+const CHAT_TOP = 3;
+const CHAT_KEEP_MS = 2 * DAY;
+const CHAT_NAME_MAX = 40;
+const CHAT_UNNAMED = "未命名的聊天";
 const CHAT_OTHER_LABEL = "其他（Cowork、Code 等）";
-const CHAT_COLORS = ["#D97757", "#ED93B1", "#7F77DD", "#5DCAA5", "#85B7EB"];
-const CHAT_OTHER_COLOR = "#8E8E93";
-const CHAT_MAX_IDS = 5;
-const CHAT_WINDOW_CAP = 12 * 60 * 60 * 1000;
-const STYLE_B_WORDS = ["大數字", "style b", "樣式b", "樣式 b"];
+const CHAT_TITLE = "今天吃掉的週額度（估計）";
 const WHERE_WORDS = ["明細", "去向", "花在哪", "每日", "where", "detail", "breakdown", "daily"];
 
 const ERRORS = {
@@ -166,6 +169,21 @@ function clampPct(value) {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
+function roundTo(value, digits) {
+  const k = 10 ** digits;
+  return Math.round(value * k) / k;
+}
+
+// 保留兩位小數的百分比，給「聊天吃掉多少額度」算差值用。
+function exactPct(value) {
+  return roundTo(Math.max(0, Math.min(100, value)), 2);
+}
+
+// 用「字」切短，不會把表情符號切成一半。
+function clip(text, max) {
+  return Array.from(text).slice(0, max).join("");
+}
+
 // 自己解析 ISO 8601：claude.ai 會回傳 6 位小數秒（.123456+00:00），
 // 部分 JavaScriptCore 版本的 Date.parse 不吃這種格式。沒有時區時視為 UTC。
 function parseIsoTime(text) {
@@ -203,8 +221,8 @@ function parseWindow(src) {
   if (raw === null) {
     return null;
   }
-  // percent 給畫面用（整數）；exact 保留一位小數，給「聊天吃掉多少額度」算差值用。
-  return { percent: clampPct(raw), exact: Math.round(Math.max(0, Math.min(100, raw)) * 10) / 10, resetAt };
+  // percent 給畫面用（整數）；exact 保留小數，給聊天估算用。
+  return { percent: clampPct(raw), exact: exactPct(raw), resetAt };
 }
 
 // extra_usage：monthly_limit / used_credits 以「分」為單位（2000 = $20.00），
@@ -244,13 +262,13 @@ function normalizeUsage(data) {
     return null;
   }
   // 欄位存在但是 null 代表這個視窗還沒開始，視為 0%。
-  const readMain = (key) => (data[key] === null ? { percent: 0, resetAt: null } : parseWindow(data[key]));
+  const readMain = (key) => (data[key] === null ? { percent: 0, exact: 0, resetAt: null } : parseWindow(data[key]));
   const fiveHour = readMain("five_hour");
   const sevenDay = readMain("seven_day");
   if (!fiveHour && !sevenDay) {
     return null;
   }
-  const keys = Object.keys(data).filter((k) => !MAIN_FIELDS.includes(k));
+  const keys = Object.keys(data).filter((k) => !MAIN_FIELDS.includes(k) && !MODEL_NAME.test(k));
   const ordered = Object.keys(KNOWN_WINDOWS).filter((k) => keys.includes(k))
     .concat(keys.filter((k) => !KNOWN_WINDOWS[k]));
   const models = [];
@@ -367,11 +385,26 @@ function recordSample(samples, win, now, keepMs, minGapMs) {
   const gap = minGapMs || MINUTE;
   const list = cleanSamples(samples).filter((s) => now - s.t <= keepMs && s.t <= now);
   if (!win || !isNum(win.percent)) return list;
+  const r = isNum(win.resetAt) ? win.resetAt : null;
   const last = list[list.length - 1];
   const prev = list[list.length - 2];
-  if ((last && now - last.t < MINUTE) || (prev && now - prev.t < gap)) list.pop();
-  list.push({ t: now, p: win.percent, r: isNum(win.resetAt) ? win.resetAt : null });
+  if (last) {
+    // 跨日或換視窗時要留下前一筆，不然午夜前、重置前的用量會被算到後面。
+    const sameSlot = taipeiDayIndex(last.t) === taipeiDayIndex(now) &&
+      (last.r === r || sameWindow(last.r, r));
+    if (now - last.t < MINUTE || (sameSlot && prev && now - prev.t < gap)) list.pop();
+  }
+  list.push({ t: now, p: win.percent, r });
   return list.slice(-600);
+}
+
+// 兩次讀數之間用掉多少百分點（p：用量、r：重置時間、at：後面那次的時間）。
+// 舊視窗到期才算換了新視窗，這時新視窗的用量全部是新的；
+// 如果只是 claude.ai 調整了重置時間（例如換方案），照樣相減，免得把整週用量當成剛用掉的。
+function usedBetween(a, b, at) {
+  if (sameWindow(a.r, b.r)) return Math.max(0, b.p - a.p);
+  if (isNum(a.r) && at >= a.r) return b.p;
+  return b.p >= a.p ? b.p - a.p : b.p;
 }
 
 // 依目前消耗速度預估用完時間。
@@ -431,13 +464,8 @@ function usageDeltas(samples) {
   const list = cleanSamples(samples).sort((a, b) => a.t - b.t);
   const deltas = [];
   for (let i = 1; i < list.length; i++) {
-    const a = list[i - 1];
-    const b = list[i];
-    let d;
-    if (sameWindow(a.r, b.r)) d = Math.max(0, b.p - a.p);
-    else if (a.r !== null && b.r !== null) d = b.p;
-    else d = b.p >= a.p ? b.p - a.p : b.p;
-    if (d > 0) deltas.push({ t: b.t, d });
+    const d = usedBetween(list[i - 1], list[i], list[i].t);
+    if (d > 0) deltas.push({ t: list[i].t, d });
   }
   return { list, deltas };
 }
@@ -494,64 +522,66 @@ function fmtToday(daily) {
 
 // ---- 每個聊天吃掉多少額度（估計） ----
 
-// /api/organizations/{id}/chat_conversations 的回應 → [{ id, name, updatedAt }]；看不懂就回傳 null。
+// chat_conversations 的回應 → [{ id, name, updatedAt }]；看不懂就回傳 null。
 function parseChatList(data) {
   const list = Array.isArray(data) ? data
     : data && Array.isArray(data.data) ? data.data
       : data && Array.isArray(data.conversations) ? data.conversations : null;
   if (!list) return null;
-  const out = [];
+  const byId = new Map();
   for (const c of list) {
     if (!c || typeof c !== "object") continue;
-    const id = typeof c.uuid === "string" ? c.uuid : typeof c.id === "string" ? c.id : null;
+    const id = typeof c.uuid === "string" ? c.uuid : c.id;
     const updatedAt = parseTime(c.updated_at ?? c.updatedAt);
-    if (!id || id.length > 64 || !updatedAt) continue;
-    const name = typeof c.name === "string" && c.name.trim() ? c.name.trim().slice(0, 40) : "未命名的聊天";
-    out.push({ id, name, updatedAt });
+    if (!isChatId(id) || !updatedAt || byId.has(id)) continue;
+    const name = typeof c.name === "string" ? clip(c.name.replace(/\s+/g, " ").trim(), CHAT_NAME_MAX) : "";
+    byId.set(id, { id, name: name || CHAT_UNNAMED, updatedAt });
   }
-  return out;
+  return [...byId.values()];
 }
 
-function exactOf(win) {
-  if (!win) return null;
-  return isNum(win.exact) ? win.exact : isNum(win.percent) ? win.percent : null;
+function isChatId(id) {
+  return typeof id === "string" && id.length > 0 && id.length <= 64;
 }
 
-// 兩次更新之間，每週用量漲了多少百分點。同一個視窗就相減；換了新視窗就是新視窗的用量。
-function weeklyDelta(prev, next) {
-  const b = exactOf(next);
-  if (b === null) return 0;
-  const a = exactOf(prev);
-  if (a === null) return 0; // 第一次記錄，不知道之前是多少
-  let d;
-  if (prev.resetAt && next.resetAt && sameWindow(prev.resetAt, next.resetAt)) d = b - a;
-  else if (prev.resetAt && next.resetAt) d = b;
-  else d = b >= a ? b - a : b;
-  return d > 0 ? Math.round(d * 10) / 10 : 0;
+// 兩次更新之間，每週用量漲了多少百分點。第一次記錄（沒有前一筆）不知道漲多少，算 0。
+function weeklyDelta(prev, next, now) {
+  if (!prev || !next) return 0;
+  // 舊版快取只有整數，這時兩邊都用整數比，免得 18 → 18.4 被當成漲了。
+  const key = isNum(prev.exact) && isNum(next.exact) ? "exact" : "percent";
+  if (!isNum(prev[key]) || !isNum(next[key])) return 0;
+  return roundTo(usedBetween({ p: prev[key], r: prev.resetAt }, { p: next[key], r: next.resetAt }, now), 2);
 }
 
-// 把這次漲的量記成一筆：誰在 since～now 之間有更新，就算誰的。list 是 null 代表聊天清單抓不到。
-function chatEntry(delta, list, since, now) {
-  const start = Math.max(since || 0, now - CHAT_WINDOW_CAP) - 2 * MINUTE;
-  const ids = Array.isArray(list)
-    ? list.filter((c) => c.updatedAt > start && c.updatedAt <= now + MINUTE)
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, CHAT_MAX_IDS)
-      .map((c) => c.id)
-    : [];
-  return { t: now, d: delta, ids };
+// 把漲的量平分給 start～now 之間有更新的聊天；找不到（或清單抓不到）就記成「其他」（ids 是空的）。
+// 每個聊天記在自己最後更新的那一天（台灣時間），隔夜才更新時，昨晚的聊天才不會算進今天。
+function chatEntries(delta, list, start, now) {
+  const hits = Array.isArray(list)
+    ? list.filter((c) => c.updatedAt > start && c.updatedAt <= now + MINUTE) : [];
+  if (!hits.length) return [{ t: now, d: delta, ids: [] }];
+  const byDay = new Map();
+  for (const c of hits) {
+    const t = Math.min(c.updatedAt, now);
+    const day = taipeiDayIndex(t);
+    const entry = byDay.get(day) || { t, d: 0, ids: [] };
+    entry.t = Math.max(entry.t, t);
+    entry.d += delta / hits.length;
+    entry.ids.push(c.id);
+    byDay.set(day, entry);
+  }
+  return [...byDay.values()].sort((a, b) => a.t - b.t);
 }
 
+// 畫面只用得到今天的紀錄，留兩天就夠了。
 function cleanChatLog(list, now) {
   if (!Array.isArray(list)) return [];
   return list
     .filter((e) => e && isTime(e.t) && isNum(e.d) && e.d > 0 && e.d <= 100 &&
-      (!isNum(now) || (now - e.t <= 8 * DAY && e.t <= now + MINUTE)))
+      (!isNum(now) || (now - e.t <= CHAT_KEEP_MS && e.t <= now + MINUTE)))
     .map((e) => ({
       t: e.t,
-      d: Math.round(e.d * 10) / 10,
-      ids: Array.isArray(e.ids)
-        ? e.ids.filter((x) => typeof x === "string" && x && x.length <= 64).slice(0, CHAT_MAX_IDS) : []
+      d: roundTo(e.d, 4),
+      ids: Array.isArray(e.ids) ? e.ids.filter(isChatId).slice(0, CHAT_LIST_LIMIT) : []
     }))
     .slice(-500);
 }
@@ -559,84 +589,67 @@ function cleanChatLog(list, now) {
 function cleanChatNames(raw) {
   const out = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const k of Object.keys(raw).slice(-80)) {
-    if (k.length <= 64 && typeof raw[k] === "string" && raw[k]) out[k] = raw[k].slice(0, 40);
+  for (const id of Object.keys(raw).slice(-200)) {
+    if (isChatId(id) && typeof raw[id] === "string" && raw[id]) out[id] = clip(raw[id], CHAT_NAME_MAX);
   }
   return out;
 }
 
-// 把新資料記進狀態：prevWin 是更新前的每週視窗，since 是上次更新的時間。
-function recordChatUsage(state, prevWin, since, list, now) {
-  const next = state;
-  next.chatLog = cleanChatLog(next.chatLog, now);
-  next.chatNames = cleanChatNames(next.chatNames);
-  const delta = weeklyDelta(prevWin, next.usage && next.usage.sevenDay);
-  if (delta <= 0) return next;
-  const entry = chatEntry(delta, list, since, now);
-  next.chatLog.push(entry);
-  if (Array.isArray(list)) {
-    for (const c of list) if (entry.ids.includes(c.id)) next.chatNames[c.id] = c.name;
+// 把這次更新記進聊天紀錄（回傳新的狀態）。prev 是更新前的 { week: 每週視窗, at: 上次更新時間 }。
+function recordChatUsage(state, prev, list, now) {
+  const log = cleanChatLog(state.chatLog, now);
+  const names = cleanChatNames(state.chatNames);
+  const week = prev && prev.week;
+  const delta = weeklyDelta(week, state.usage && state.usage.sevenDay, now);
+  if (delta > 0) {
+    let start = isNum(prev.at) ? prev.at : now;
+    // 中間重置過的話，重置前的聊天用的是舊視窗的額度，不能算進來。
+    if (isNum(week.resetAt) && now >= week.resetAt) start = Math.max(start, week.resetAt);
+    log.push(...chatEntries(delta, list, start, now));
   }
-  // 只留還有用到的名字
-  const used = new Set(next.chatLog.flatMap((e) => e.ids));
-  for (const k of Object.keys(next.chatNames)) if (!used.has(k)) delete next.chatNames[k];
-  next.chatLog = next.chatLog.slice(-500);
-  return next;
+  const used = new Set(log.flatMap((e) => e.ids));
+  for (const c of Array.isArray(list) ? list : []) names[c.id] = c.name;
+  for (const id of Object.keys(names)) if (!used.has(id)) delete names[id];
+  return { ...state, chatLog: log.slice(-500), chatNames: names };
 }
 
-function fmtPctPoint(x) {
-  if (!isNum(x)) return "--";
-  const v = x >= 10 ? Math.round(x) : Math.round(x * 10) / 10;
-  return `+${v}%`;
+function fmtShare(pct) {
+  return `約 +${pct >= 10 ? Math.round(pct) : roundTo(pct, 1)}%`;
 }
 
-// 今天（台灣時間）各聊天吃掉多少每週額度，由多到少。
-function chatBreakdown(log, names, now, limit) {
+// 今天（台灣時間）各聊天大約吃掉多少每週額度：
+// ranked：全部聊天由多到少；rows：前 3 名；other：其餘的量（沒有就是 null）。
+function chatBreakdown(log, names, now) {
   const today = taipeiDayIndex(now);
-  const totals = new Map();
+  const sums = new Map();
   let total = 0;
-  const entries = cleanChatLog(log, now).filter((e) => taipeiDayIndex(e.t) === today);
-  for (const e of entries) {
+  for (const e of cleanChatLog(log, now)) {
+    if (taipeiDayIndex(e.t) !== today) continue;
     total += e.d;
-    if (!e.ids.length) {
-      totals.set(CHAT_OTHER, (totals.get(CHAT_OTHER) || 0) + e.d);
-      continue;
-    }
-    const share = e.d / e.ids.length;
-    for (const id of e.ids) totals.set(id, (totals.get(id) || 0) + share);
+    for (const id of e.ids) sums.set(id, (sums.get(id) || 0) + e.d / e.ids.length);
   }
-  const all = [...totals.entries()]
-    .map(([id, pct]) => ({
-      id,
-      label: id === CHAT_OTHER ? CHAT_OTHER_LABEL : (names && names[id]) || "未命名的聊天",
-      pct: Math.round(pct * 10) / 10,
-      other: id === CHAT_OTHER
-    }))
-    .filter((x) => x.pct > 0)
-    .sort((a, b) => b.pct - a.pct);
-  const max = limit || 3;
-  let rows = all.slice(0, max);
-  const rest = all.slice(max);
-  if (rest.length) {
-    // 超出的併進「其他」那一列（沒有就把最後一列換成「其他」）
-    const restSum = rest.reduce((s, x) => s + x.pct, 0);
-    const o = rows.find((x) => x.other);
-    if (o) o.pct = Math.round((o.pct + restSum) * 10) / 10;
-    else {
-      const last = rows.pop();
-      rows.push({ id: CHAT_OTHER, label: "其他", pct: Math.round((last.pct + restSum) * 10) / 10, other: true });
-    }
-    rows.sort((a, b) => b.pct - a.pct);
-  }
-  let ci = 0;
-  rows = rows.map((r) => ({ ...r, text: fmtPctPoint(r.pct), color: r.other ? CHAT_OTHER_COLOR : CHAT_COLORS[ci++ % CHAT_COLORS.length] }));
-  return { rows, total: Math.round(total * 10) / 10, hasData: rows.length > 0 };
+  // 不到 0.05% 會顯示成「約 +0%」，直接併進「其他」。
+  const visible = (pct) => pct >= 0.05;
+  const item = (label, pct) => ({ label, pct, text: fmtShare(pct) });
+  const ranked = [...sums]
+    .filter(([, pct]) => visible(pct))
+    .sort((a, b) => b[1] - a[1])
+    .map(([id, pct]) => item((names && typeof names[id] === "string" && names[id]) || CHAT_UNNAMED, pct));
+  const rows = ranked.slice(0, CHAT_TOP);
+  const rest = total - rows.reduce((sum, r) => sum + r.pct, 0);
+  // 排不進前 3 名的聊天也在裡面時，就不能只寫「Cowork、Code 等」。
+  const other = visible(rest) ? item(ranked.length > CHAT_TOP ? "其他" : CHAT_OTHER_LABEL, rest) : null;
+  return { ranked, rows, other, total: roundTo(total, 2), hasData: rows.length > 0 || !!other };
+}
+
+// 小工具參數：全形字、大小寫都接受。
+function cleanParam(raw) {
+  return String(raw || "").normalize("NFKC").trim().toLowerCase();
 }
 
 function parseStyle(raw) {
-  const p = String(raw || "").toLowerCase();
-  if (STYLE_B_WORDS.some((w) => p.includes(w))) return "b";
-  return /(^|[^a-z0-9])b($|[^a-z0-9])/.test(p) ? "b" : "a";
+  const p = cleanParam(raw);
+  return p.includes("大數字") || /(^|[^a-z0-9])b($|[^a-z0-9])/.test(p) ? "b" : "a";
 }
 
 // ---- 時間格式（Asia/Taipei） ----
@@ -753,13 +766,13 @@ function extraText(extra) {
 
 // 參數可以混著寫，例如「7d 明細」。
 function parseParam(raw) {
-  const p = String(raw || "").trim().toLowerCase();
+  const p = cleanParam(raw);
   if (/週|周/.test(p) || /(^|[^a-z0-9])(7d|7|w|week|weekly)($|[^a-z0-9])/.test(p)) return "7d";
   return "5h";
 }
 
 function parseMode(raw) {
-  const p = String(raw || "").toLowerCase();
+  const p = cleanParam(raw);
   return WHERE_WORDS.some((w) => p.includes(w)) ? "where" : "usage";
 }
 
@@ -795,7 +808,7 @@ function cleanWindow(w) {
     percent: clampPct(w.percent),
     resetAt: isTime(w.resetAt) ? w.resetAt : null
   };
-  if (isNum(w.exact)) out.exact = Math.round(Math.max(0, Math.min(100, w.exact)) * 10) / 10;
+  if (isNum(w.exact)) out.exact = exactPct(w.exact);
   return out;
 }
 
@@ -846,7 +859,8 @@ function sanitizeState(raw) {
         ? u.models
           .map((m) => {
             const w = cleanWindow(m);
-            return w && m && typeof m.label === "string" && m.label
+            // 舊版快取裡可能還有分模型的分項
+            return w && m && typeof m.label === "string" && m.label && !MODEL_NAME.test(m.label)
               ? { label: m.label.slice(0, 30), ...w } : null;
           })
           .filter(Boolean)
@@ -922,7 +936,8 @@ function planNotifications(notifyState, usage, now, settings, error, samples) {
   if (s.notifyWeekly) windows.push(["sevenDay", "每週"]);
 
   // 用太快提早通知：照目前速度，會比重置早一段時間用完，就先提醒一次（每個視窗一次）。
-  if (s.notifyPace) {
+  // 斷線時的舊資料不能拿來預估，所以只在更新成功時判斷。
+  if (s.notifyPace && !error) {
     for (const [name, label] of windows) {
       const cfg = PACE_ALERT[name];
       const win = currentWindow(usage[name], now);
@@ -980,7 +995,8 @@ function storedError(state) {
 }
 
 // 依快取狀態整理出畫面要用的資料。
-function buildView(rawState, now, error) {
+function buildView(rawState, now, error, settings) {
+  const chatEnabled = cleanSettings(settings).chatBreakdown;
   const state = sanitizeState(rawState);
   const usage = state.usage;
   const fh = usage ? currentWindow(usage.fiveHour, now) : null;
@@ -1001,6 +1017,8 @@ function buildView(rawState, now, error) {
       resetWhen,
       resetLabel: weekly && resetWhen ? `${resetWhen} 重置` : countdown,
       resetLabelShort: weekly && resetWhen ? `${resetWhen} 重置` : countdownShort,
+      // 跟 resetLabelShort 互補：5 小時補上時刻，每週補上倒數
+      resetHint: !resetWhen ? "" : weekly ? `${fmtDurationShort(win.resetAt - now)}後` : resetWhen,
       prediction: pred,
       predictionText: predictionText(pred, now),
       predictionShort: predictionShort(pred, now),
@@ -1027,7 +1045,8 @@ function buildView(rawState, now, error) {
     sevenDay: make(sd, SEVEN_DAYS, state.samples7d, "每週", true),
     models,
     daily: dailyBreakdown(state.samples7d, now),
-    chats: chatBreakdown(state.chatLog, state.chatNames, now, 3),
+    chatEnabled,
+    chats: chatBreakdown(chatEnabled ? state.chatLog : [], state.chatNames, now),
     fields: usage ? usage.fields : [],
     extra,
     extraText: extraText(extra),
@@ -1065,7 +1084,9 @@ function summaryText(view, now) {
     parts.push(`5 小時 ${w.percent}%（${w.countdown}${extra}）`);
   }
   if (view.sevenDay) {
-    parts.push(`每週 ${view.sevenDay.percent}%（${view.sevenDay.resetLabel}）`);
+    const w = view.sevenDay;
+    const extra = w.predictionShort ? `，${w.predictionShort}` : "";
+    parts.push(`每週 ${w.percent}%（${w.resetLabel}${extra}）`);
   }
   if (view.extraText) parts.push(`使用量額度 ${view.extraText}`);
   if (view.daily.hasData && isNum(view.daily.today)) {
@@ -1101,17 +1122,24 @@ function demoState(now) {
     fetchedAt: now,
     orgName: "示範資料",
     samples5h: samples5h.map((s) => ({ ...s, p: Math.max(0, s.p) })),
-    samples7d
+    samples7d,
+    chatLog: [
+      { t: now, d: 4, ids: ["demo-1"] },
+      { t: now, d: 2.5, ids: ["demo-2"] },
+      { t: now, d: 1.2, ids: ["demo-3"] },
+      { t: now, d: 1.8, ids: [] }
+    ],
+    chatNames: { "demo-1": "微積分期末複習", "demo-2": "小工具開發", "demo-3": "英文作文修改" }
   });
 }
 
 // ---------------------------------------------------------------------------
 // claude.ai 非官方介面
 
-async function apiGet(path, sessionKey) {
+async function apiGet(path, sessionKey, timeoutS) {
   const req = new Request(BASE_URL + path);
   req.method = "GET";
-  req.timeoutInterval = REQUEST_TIMEOUT_S;
+  req.timeoutInterval = timeoutS || REQUEST_TIMEOUT_S;
   req.headers = {
     Cookie: `sessionKey=${sessionKey}`,
     Accept: "application/json",
@@ -1156,14 +1184,25 @@ async function fetchUsageFor(orgId, sessionKey) {
   return usage;
 }
 
+// 抓不到、被擋、格式看不懂都回傳 null，不影響用量；這次漲的量會算進「其他」。
 async function fetchChatList(orgId, sessionKey) {
   try {
-    return parseChatList(await apiGet(
-      `/api/organizations/${encodeURIComponent(orgId)}/chat_conversations?limit=30`, sessionKey));
+    const path = `/api/organizations/${encodeURIComponent(orgId)}/chat_conversations?limit=${CHAT_LIST_LIMIT}`;
+    return parseChatList(await apiGet(path, sessionKey, CHAT_TIMEOUT_S));
   } catch (e) {
-    // 聊天清單抓不到不影響用量，這次漲的量就算在「其他」
     return null;
   }
+}
+
+// 每週用量有漲時才去抓聊天清單；設定關掉時連舊紀錄（含聊天名稱）一起清掉。
+async function updateChatUsage(state, prev, settings, orgId, sessionKey, now) {
+  if (!settings.chatBreakdown) return forgetChats(state);
+  const rose = weeklyDelta(prev.week, state.usage.sevenDay, now) > 0;
+  return recordChatUsage(state, prev, rose ? await fetchChatList(orgId, sessionKey) : null, now);
+}
+
+function forgetChats(state) {
+  return { ...state, chatLog: [], chatNames: {} };
 }
 
 async function fetchUsage(sessionKey, orgId) {
@@ -1278,15 +1317,9 @@ async function refresh(now, opts) {
     if (result.orgId && result.orgId !== readSecret(KEY_ORG)) {
       Keychain.set(KEY_ORG, result.orgId);
     }
-    const prevWeek = state.usage ? state.usage.sevenDay : null;
-    const since = state.fetchedAt || null;
+    const prev = { week: state.usage ? state.usage.sevenDay : null, at: state.fetchedAt };
     state = applySuccess(state, result, now);
-    if (settings.chatBreakdown && weeklyDelta(prevWeek, state.usage.sevenDay) > 0) {
-      const list = await fetchChatList(result.orgId, sessionKey);
-      state = recordChatUsage(state, prevWeek, since, list, now);
-    } else {
-      state = recordChatUsage(state, null, since, null, now);
-    }
+    state = await updateChatUsage(state, prev, settings, result.orgId, sessionKey, now);
   } catch (e) {
     error = e instanceof UsageError ? e : new UsageError("network", e && e.message);
     state.lastError = { kind: error.kind, at: now };
@@ -1357,6 +1390,36 @@ const PALETTE = {
   orange: () => Color.dynamic(new Color("#E08A00"), new Color("#FFB23F")),
   red: () => Color.dynamic(new Color("#D64545"), new Color("#FF6B6B"))
 };
+
+// 聊天第 1～3 名的顏色（淺色底、深色底各一組，色盲也分得出來），「其他」用灰色。
+const CHAT_COLORS = [["#CF6340", "#D97757"], ["#257DE0", "#338CED"], ["#00907A", "#00A888"]];
+const CHAT_OTHER_COLOR = ["#8E8B82", "#85827B"];
+
+function chatColor(index) {
+  const [light, dark] = CHAT_COLORS[index] || CHAT_OTHER_COLOR;
+  return Color.dynamic(new Color(light), new Color(dark));
+}
+
+// 小工具大小（pt）。Scriptable 不會告訴腳本實際大小，只能用螢幕高度推估；
+// 認不得的機型就當成最小的 4.7 吋，寧可留白也不要被裁切。
+const WIDGET_SIZES = [
+  { minScreen: 926, width: 364, medium: 170, large: 382 },
+  { minScreen: 844, width: 338, medium: 158, large: 354 },
+  { minScreen: 812, width: 329, medium: 155, large: 345 },
+  { minScreen: 0, width: 321, medium: 148, large: 324 }
+];
+
+function widgetSize() {
+  const smallest = WIDGET_SIZES[WIDGET_SIZES.length - 1];
+  try {
+    if (!Device.isPhone()) return smallest;
+    const screen = Device.screenSize();
+    const height = Math.max(screen.width, screen.height);
+    return WIDGET_SIZES.find((x) => height >= x.minScreen) || smallest;
+  } catch (e) {
+    return smallest;
+  }
+}
 
 // 圖片（圓環、趨勢圖）無法用動態顏色，所以挑深淺底色上都清楚的中間色，
 // 不依賴 Device.isUsingDarkAppearance()（它在小工具裡不可靠）。
@@ -1506,6 +1569,7 @@ function symbolImage(name, size) {
   }
 }
 
+// 太長時預設最多縮到 70%；scale: 1 代表不縮字，直接用「…」截斷（聊天名稱用）。
 function addText(stack, text, font, color, opts) {
   const t = stack.addText(String(text));
   t.font = font;
@@ -1516,7 +1580,7 @@ function addText(stack, text, font, color, opts) {
 }
 
 // 用 stack 疊出來的進度條，可以用動態顏色。
-function addBar(parent, percent, width, height, level) {
+function addBar(parent, percent, width, height, color) {
   const track = parent.addStack();
   track.size = new Size(width, height);
   track.cornerRadius = height / 2;
@@ -1527,10 +1591,9 @@ function addBar(parent, percent, width, height, level) {
     const fill = track.addStack();
     fill.size = new Size(Math.max(height, Math.round((width * p) / 100)), height);
     fill.cornerRadius = height / 2;
-    fill.backgroundColor = levelColor(level);
+    fill.backgroundColor = color;
   }
   track.addSpacer();
-  return track;
 }
 
 // 圓環儀表：圓環是背景圖，中間的百分比是文字（才能跟著深淺色變色）。
@@ -1579,15 +1642,16 @@ function addDailyBars(parent, daily, colW, barMaxH, showValues) {
   for (const day of daily.days) {
     const col = row.addStack();
     col.layoutVertically();
-    col.size = new Size(colW, barMaxH + 13 + (showValues ? 11 : 0));
-    col.addSpacer();
+    col.size = new Size(colW, 0);
+    const h = day.pct ? Math.max(3, Math.round((barMaxH * day.pct) / scale)) : 2;
+    // 用固定間距把長條推到底，欄高就不會因為字型行高不同而被裁切
+    if (barMaxH > h) col.addSpacer(barMaxH - h);
     if (showValues) {
       centered(col, (r) => addText(r, day.pct === null ? "–" : `${day.pct}`, Font.mediumSystemFont(8),
         day.isToday ? PALETTE.accent() : PALETTE.dim()));
     }
     centered(col, (r) => {
       const bar = r.addStack();
-      const h = day.pct ? Math.max(3, Math.round((barMaxH * day.pct) / scale)) : 2;
       bar.size = new Size(barW, h);
       bar.cornerRadius = Math.min(3, h / 2);
       bar.backgroundColor = !day.pct ? PALETTE.track() : day.isToday ? PALETTE.accent() : PALETTE.bar();
@@ -1688,7 +1752,7 @@ function buildSmall(widget, view, primaryKey, now) {
     addText(side, secondary.label, Font.semiboldSystemFont(10), PALETTE.dim());
     addText(side, `${secondary.percent}%`, Font.boldRoundedSystemFont(16), levelColor(secondary.level));
     side.addSpacer(3);
-    addBar(side, secondary.percent, 44, 4, secondary.level);
+    addBar(side, secondary.percent, 44, 4, levelColor(secondary.level));
   }
   row.addSpacer();
 
@@ -1701,66 +1765,19 @@ function buildSmall(widget, view, primaryKey, now) {
   addText(widget, statusLine(view, now), Font.systemFont(9), statusColor(view));
 }
 
-// 主畫面・中（寬度以最小的 321pt 設計）
-// 分項長條要畫的資料：claude.ai 有給分類（Sonnet／Opus／Claude Code…）就用分類，
-// 沒有的話改用「這週用在哪個時段」，兩個都沒有就回傳 null。
-function breakdownRows(view, max) {
-  const limit = max || 3;
-  if (view.models.length) {
-    const used = view.models.filter((m) => m.percent > 0);
-    const list = (used.length ? used : view.models).slice().sort((a, b) => b.percent - a.percent);
-    return {
-      kind: "models",
-      title: "每週分項",
-      rows: list.slice(0, limit).map((m) => ({
-        label: shortModelLabel(m.label),
-        fullLabel: m.label,
-        percent: m.percent,
-        text: `${m.percent}%`,
-        level: m.level
-      }))
-    };
-  }
-  const periods = view.daily && view.daily.periods ? view.daily.periods : [];
-  if (periods.length) {
-    const top = periods.slice().sort((a, b) => b.share - a.share).slice(0, limit);
-    // 照一天的順序排（凌晨→晚上），比較好讀
-    const ordered = periods.filter((x) => top.includes(x));
-    return {
-      kind: "periods",
-      title: "近 7 天用在哪個時段",
-      rows: ordered.map((x) => ({ label: x.label, percent: x.share, text: `${x.share}%`, level: "accent" }))
-    };
-  }
-  return null;
+// 圓環、大數字旁邊已經有重置時間，用完時就不用再寫一次幾點恢復。
+function predictionNote(win) {
+  return win.prediction.kind === "full" ? "已用完" : win.predictionShort;
 }
 
-function shortModelLabel(label) {
-  return String(label || "").replace(/\s*每週$/, "").replace(/\s*5 小時$/, "（5h）") || "其他";
+// 預估文字的顏色：會提早用完是橙色（用量已經紅了就紅色），用不完是綠色。
+function predictionColor(win) {
+  if (win.prediction.kind === "never") return PALETTE.green();
+  return win.prediction.kind === "full" || win.level === "red" ? PALETTE.red() : PALETTE.orange();
 }
 
-// 一列一個分項：名稱｜長條｜百分比
-function addBreakdownRows(parent, rows, labelW, barW, rowH, gap) {
-  rows.forEach((r, i) => {
-    if (i > 0) parent.addSpacer(gap);
-    const row = parent.addStack();
-    row.layoutHorizontally();
-    row.centerAlignContent();
-    const name = row.addStack();
-    name.size = new Size(labelW, rowH);
-    name.centerAlignContent();
-    addText(name, r.label, Font.semiboldSystemFont(10), PALETTE.text(), { scale: 0.6 });
-    name.addSpacer();
-    row.addSpacer(6);
-    addBar(row, r.percent, barW, Math.max(5, rowH - 6), r.level);
-    row.addSpacer(6);
-    addText(row, r.text, Font.semiboldRoundedSystemFont(10),
-      r.level === "accent" ? PALETTE.accent() : levelColor(r.level));
-  });
-}
-
-// 中尺寸右下角／分項標題右邊的那句：有開使用量額度就顯示額度，否則顯示今天用了多少與本週節奏。
-function mediumSideNote(view) {
+// 使用量額度；沒開的話改顯示今天用了多少與本週節奏。
+function sideNote(view) {
   if (view.extraText) {
     return { text: `使用量額度 ${view.extraText}`, color: levelColor(view.extraLevel) };
   }
@@ -1770,212 +1787,236 @@ function mediumSideNote(view) {
   return { text: parts.join("・"), color: pace ? levelColor(pace.level) : PALETTE.dim() };
 }
 
-// 左邊一欄：圓環＋名稱、重置、預估（中尺寸 A 用）
-function addRingInfo(parent, win, fallbackLabel, diameter) {
-  const col = parent.addStack();
-  col.layoutHorizontally();
-  col.centerAlignContent();
-  if (!win) {
-    const info = col.addStack();
-    info.layoutVertically();
-    addText(info, fallbackLabel, Font.semiboldSystemFont(10), PALETTE.dim());
-    addText(info, "無資料", Font.systemFont(11), PALETTE.dim());
-    return col;
-  }
-  addRing(col, win, diameter, 5, 12);
-  col.addSpacer(6);
-  const info = col.addStack();
-  info.layoutVertically();
-  addText(info, win.label, Font.semiboldSystemFont(10), PALETTE.dim());
-  addText(info, win.resetLabelShort, Font.semiboldSystemFont(10), PALETTE.text());
-  if (win.predictionShort) {
-    // 會在重置前用完：橙色（已經紅了就紅色）；用不完：綠色
-    const soon = win.prediction.kind === "at" || win.prediction.kind === "full";
-    const pc = soon ? (win.level === "red" ? PALETTE.red() : PALETTE.orange()) : PALETTE.green();
-    addText(info, win.predictionShort, Font.mediumSystemFont(10), pc);
-  }
-  return col;
-}
-
-// 分項要畫的內容：優先用「今天各聊天吃掉多少週額度」，沒有就用分類／時段。
-function itemsForBreakdown(view, chats, max, fullLabels) {
-  if (chats && chats.hasData) {
-    return {
-      title: "今天吃掉的週額度（估計）",
-      rows: chats.rows.slice(0, max).map((r) => ({
-        label: r.label, percent: r.pct, text: r.text, color: r.color, hex: r.color
-      })),
-      scale: Math.max(...chats.rows.map((r) => r.pct), 1)
-    };
-  }
-  const b = breakdownRows(view, max);
-  if (!b) return null;
-  return {
-    title: b.title,
-    rows: b.rows.map((r, i) => ({
-      label: fullLabels && r.fullLabel ? r.fullLabel : r.label,
-      percent: r.percent,
-      text: r.text,
-      level: r.level,
-      hex: r.level === "accent" ? CHAT_COLORS[i % CHAT_COLORS.length] : IMAGE_COLORS[r.level] || IMAGE_COLORS.none
-    })),
-    scale: 100
-  };
-}
-
-// 名稱一行、細長條一行（A 樣式的聊天排行）
-function addItemRows(parent, items, width, gap) {
-  items.rows.forEach((r, i) => {
-    if (i > 0) parent.addSpacer(gap);
-    const line = parent.addStack();
-    line.layoutHorizontally();
-    line.size = new Size(width, 0);
-    addText(line, r.label, Font.mediumSystemFont(10), PALETTE.text(), { scale: 0.75 });
-    line.addSpacer();
-    addText(line, r.text, Font.semiboldRoundedSystemFont(10), r.color ? new Color(r.color) : levelColor(r.level));
-    parent.addSpacer(2);
-    const pct = items.scale > 0 ? (r.percent / items.scale) * 100 : 0;
-    const track = parent.addStack();
-    track.size = new Size(width, 4);
-    track.cornerRadius = 2;
-    track.backgroundColor = PALETTE.track();
-    track.layoutHorizontally();
-    if (pct > 0) {
-      const fill = track.addStack();
-      fill.size = new Size(Math.max(4, Math.round((width * Math.min(100, pct)) / 100)), 4);
-      fill.cornerRadius = 2;
-      fill.backgroundColor = r.color ? new Color(r.color) : levelColor(r.level);
-    }
-    track.addSpacer();
-  });
-}
-
-// 一條彩色比例條（B 樣式），用圖片畫
-function ratioBarImage(items, width, height) {
-  const ctx = newContext(width, height);
-  const total = items.rows.reduce((sum, r) => sum + Math.max(0, r.percent), 0);
-  const bg = new Path();
-  bg.addRoundedRect(new Rect(0, 0, width, height), height / 2, height / 2);
-  ctx.addPath(bg);
-  ctx.setFillColor(new Color(IMAGE_COLORS.track, 0.25));
-  ctx.fillPath();
-  if (total <= 0) return ctx.getImage();
-  let x = 0;
-  items.rows.forEach((r) => {
-    const w = (width * Math.max(0, r.percent)) / total;
-    if (w <= 0) return;
-    ctx.setFillColor(new Color(r.hex || IMAGE_COLORS.none));
-    ctx.fillRect(new Rect(x, 0, Math.max(1, w - 1), height));
-    x += w;
-  });
-  return ctx.getImage();
-}
-
-function addLegend(parent, items, maxChars) {
+// 圓環＋三行字：名稱與另一種重置時間、重置、預估（樣式 A 用）。
+// 5 小時第一行是時刻、第二行是倒數；每週反過來，跟其他尺寸一樣以時刻為主。
+function addRingInfo(parent, win, name, diameter) {
   const row = parent.addStack();
   row.layoutHorizontally();
   row.centerAlignContent();
-  items.rows.forEach((r, i) => {
-    if (i > 0) row.addSpacer(8);
-    addText(row, "●", Font.systemFont(9), new Color(r.hex || IMAGE_COLORS.none));
-    row.addSpacer(2);
-    const name = r.label.length > maxChars ? `${r.label.slice(0, maxChars)}…` : r.label;
-    addText(row, `${name} ${r.text}`, Font.mediumSystemFont(10), PALETTE.text(), { scale: 0.6 });
+  if (!win) {
+    addText(row, `${name}：無資料`, Font.systemFont(11), PALETTE.dim());
+    return;
+  }
+  addRing(row, win, diameter, 5, 13);
+  row.addSpacer(6);
+  const info = row.addStack();
+  info.layoutVertically();
+  addText(info, win.resetHint ? `${win.label}・${win.resetHint}` : win.label, Font.semiboldSystemFont(10), PALETTE.dim());
+  addText(info, win.resetLabelShort, Font.semiboldSystemFont(10), PALETTE.text());
+  if (win.predictionShort) {
+    addText(info, predictionNote(win), Font.mediumSystemFont(10), predictionColor(win));
+  }
+}
+
+// 要列出來的聊天：前 3 名；不到 3 名時把「其他」也列成一條，其餘情況「其他」另外寫在旁邊。
+function chatRows(chats) {
+  const rows = chats.rows.map((r, i) => ({ ...r, color: chatColor(i) }));
+  const listOther = chats.other && rows.length < CHAT_TOP;
+  if (listOther) rows.push({ ...chats.other, color: chatColor(-1), scale: 0.7 });
+  return { rows, leftover: chats.other && !listOther ? chats.other : null };
+}
+
+// 固定寬度的橫向格子。名稱和百分比各放一格，名稱再長也擠不到百分比。
+function addCell(parent, width) {
+  const cell = parent.addStack();
+  cell.size = new Size(width, 0);
+  cell.layoutHorizontally();
+  return cell;
+}
+
+// 聊天排行：名稱＋「約 +4%」一行，細長條一行。長條以最多的那一條為滿格。
+function addChatRows(parent, rows, width, gap) {
+  const pctW = 46;
+  const max = Math.max(...rows.map((r) => r.pct));
+  rows.forEach((r, i) => {
+    if (i > 0) parent.addSpacer(gap);
+    const line = addCell(parent, width);
+    const name = addCell(line, width - pctW);
+    addText(name, r.label, Font.mediumSystemFont(10), PALETTE.text(), { scale: r.scale || 1 });
+    name.addSpacer();
+    const pct = addCell(line, pctW);
+    pct.addSpacer();
+    addText(pct, r.text, Font.semiboldRoundedSystemFont(10), PALETTE.text());
+    parent.addSpacer(2);
+    addBar(parent, (r.pct / max) * 100, width, 4, r.color);
   });
+}
+
+// 一條彩色比例條（樣式 B）。用 stack 疊，深淺色會自動換色；每段至少 4pt 才看得到。
+function addRatioBar(parent, items, width, height) {
+  const gap = 2;
+  const minW = 4;
+  const total = items.reduce((sum, r) => sum + r.pct, 0);
+  const free = width - gap * (items.length - 1) - minW * items.length;
+  const bar = parent.addStack();
+  bar.size = new Size(width, height);
+  bar.cornerRadius = height / 2;
+  bar.layoutHorizontally();
+  let used = 0;
+  items.forEach((r, i) => {
+    if (i > 0) bar.addSpacer(gap);
+    const last = i === items.length - 1;
+    const w = last ? free - used : Math.round((free * r.pct) / total);
+    used += w;
+    const seg = bar.addStack();
+    seg.size = new Size(minW + w, height);
+    seg.backgroundColor = r.color;
+  });
+}
+
+// 比例條的圖例：一格一個聊天，上面是名字、下面是「約 +4%」（排成一行字的話，小螢幕名字只剩兩個字）。
+function addLegend(parent, items, width) {
+  const gap = 8;
+  const dotW = 10;
+  const chats = items.filter((r) => !r.other).length;
+  // 只有「其他」時用整條寬度，不然固定留 46pt 給它，剩下的平分給聊天。
+  const otherW = chats ? 46 : width;
+  const free = width - gap * (items.length - 1) - (chats < items.length ? otherW : 0);
+  const chatW = chats ? Math.min(110, Math.floor(free / chats)) : 0;
+  const row = parent.addStack();
+  row.layoutHorizontally();
+  items.forEach((r, i) => {
+    if (i > 0) row.addSpacer(gap);
+    const cellW = r.other ? otherW : chatW;
+    const cell = row.addStack();
+    cell.layoutVertically();
+    const top = addCell(cell, cellW);
+    top.centerAlignContent();
+    const dot = top.addStack();
+    dot.size = new Size(7, 7);
+    dot.cornerRadius = 3.5;
+    dot.backgroundColor = r.color;
+    top.addSpacer(dotW - 7);
+    const name = addCell(top, cellW - dotW);
+    addText(name, r.label, Font.mediumSystemFont(9), PALETTE.text(), { scale: 1 });
+    name.addSpacer();
+    const bottom = addCell(cell, cellW);
+    bottom.addSpacer(dotW);
+    addText(bottom, r.text, Font.semiboldRoundedSystemFont(9), PALETTE.dim());
+    bottom.addSpacer();
+  });
+}
+
+// 大數字（樣式 B 與大尺寸）：名稱＋重置時間、百分比、預估
+function addBigNumber(parent, win, name, size) {
+  const col = parent.addStack();
+  col.layoutVertically();
+  const head = col.addStack();
+  head.layoutHorizontally();
+  addText(head, name, Font.semiboldSystemFont(10), PALETTE.text());
+  if (win) {
+    head.addSpacer(5);
+    addText(head, win.resetLabelShort, Font.mediumSystemFont(10), PALETTE.dim());
+  }
+  addText(col, win ? `${win.percent}%` : "--", Font.boldRoundedSystemFont(size),
+    win ? levelColor(win.level) : PALETTE.dim());
+  if (win && win.predictionShort) {
+    addText(col, predictionNote(win), Font.semiboldSystemFont(10), predictionColor(win));
+  }
+}
+
+function addBigNumbers(parent, view, size, gap) {
+  const row = parent.addStack();
+  row.layoutHorizontally();
+  row.topAlignContent();
+  addBigNumber(row, view.fiveHour, "5 小時", size);
+  row.addSpacer(gap);
+  addBigNumber(row, view.sevenDay, "每週", size);
   row.addSpacer();
   return row;
 }
 
-// 大數字：名稱、百分比、一行說明（B 樣式與大尺寸用）
-function addBigNumber(parent, win, fallbackLabel, size, weekly) {
-  const col = parent.addStack();
-  col.layoutVertically();
-  addText(col, win ? win.label : fallbackLabel, Font.semiboldSystemFont(10), PALETTE.dim());
-  addText(col, win && isNum(win.percent) ? `${win.percent}%` : "--", Font.boldRoundedSystemFont(size),
-    win ? levelColor(win.level) : PALETTE.dim());
-  if (win) {
-    const at = win.prediction.kind === "at" || win.prediction.kind === "full";
-    const sub = at ? win.predictionShort : weekly ? win.resetLabelShort : win.countdownShort;
-    addText(col, sub, Font.mediumSystemFont(10), at ? PALETTE.orange() : PALETTE.dim());
-    if (at || weekly) {
-      // 另一個資訊也給：5 小時給倒數、每週給「重置前用不完」
-      const extra = at ? win.resetLabelShort : win.predictionShort;
-      if (extra && extra !== sub) addText(col, extra, Font.systemFont(9), PALETTE.dim());
-    }
+function addTrend(parent, view, now, width, height) {
+  const level = view.fiveHour ? view.fiveHour.level : "none";
+  const image = sparkImage(view.samples5h, now, FIVE_HOURS, width, height, IMAGE_COLORS[level]);
+  if (image) {
+    parent.addImage(image).imageSize = new Size(width, height);
+  } else {
+    addText(parent, "累積資料中…（每次更新會記錄一筆）", Font.systemFont(10), PALETTE.dim());
   }
-  return col;
 }
 
-// 主畫面・中（預設，樣式 A）：左邊兩個圓環各附預估，右邊今天各聊天吃掉多少週額度
-function buildMedium(widget, view, now) {
+function mediumFrame(widget, view, now) {
   widget.backgroundColor = PALETTE.bg();
-  widget.setPadding(12, 14, 12, 14);
+  widget.setPadding(10, 14, 10, 14);
   addHeader(widget, "Claude 用量", statusLine(view, now), statusColor(view));
-  widget.addSpacer(6);
+}
+
+// 主畫面・中（預設，樣式 A）：左邊兩個圓環，右邊今天前 3 名聊天的細長條，最下面一行小字
+function buildMedium(widget, view, now) {
+  const size = widgetSize();
+  const width = size.width - 28;
+  const rightW = Math.round(width * 0.48);
+  mediumFrame(widget, view, now);
+  widget.addSpacer(5);
 
   const body = widget.addStack();
   body.layoutHorizontally();
+  body.topAlignContent();
   const left = body.addStack();
-  left.layoutVertically();
-  addRingInfo(left, view.fiveHour, "5 小時", 40);
-  left.addSpacer(6);
-  addRingInfo(left, view.sevenDay, "每週", 40);
+  left.size = new Size(width - rightW - 10, 0);
+  left.layoutHorizontally();
+  const rings = left.addStack();
+  rings.layoutVertically();
+  const diameter = size.medium >= 155 ? 44 : 40;
+  addRingInfo(rings, view.fiveHour, "5 小時", diameter);
+  rings.addSpacer(5);
+  addRingInfo(rings, view.sevenDay, "每週", diameter);
+  left.addSpacer();
   body.addSpacer(10);
 
   const right = body.addStack();
   right.layoutVertically();
-  const W = 140;
-  const items = itemsForBreakdown(view, view.chats, 3, false);
-  if (items) {
-    addText(right, items.title, Font.semiboldSystemFont(9), PALETTE.dim());
-    right.addSpacer(4);
-    addItemRows(right, items, W, 4);
+  const { rows, leftover } = chatRows(view.chats);
+  if (rows.length) {
+    addText(right, CHAT_TITLE, Font.semiboldSystemFont(9), PALETTE.dim());
+    right.addSpacer(3);
+    addChatRows(right, rows, rightW, size.medium >= 155 ? 6 : 4);
   } else {
     addText(right, "近 5 小時趨勢", Font.semiboldSystemFont(9), PALETTE.dim());
     right.addSpacer(3);
-    const trendColor = IMAGE_COLORS[view.fiveHour ? view.fiveHour.level : "none"];
-    const spark = sparkImage(view.samples5h, now, FIVE_HOURS, W, 26, trendColor);
-    if (spark) {
-      const img = right.addImage(spark);
-      img.imageSize = new Size(W, 26);
-    } else {
-      addText(right, "累積資料中…", Font.systemFont(10), PALETTE.dim());
+    addTrend(right, view, now, rightW, 36);
+    if (view.chatEnabled) {
+      right.addSpacer(5);
+      addText(right, "今天還沒有聊天用量紀錄", Font.systemFont(9), PALETTE.dim());
     }
   }
-  right.addSpacer();
-  const note = mediumSideNote(view);
-  if (note) addText(right, note.text, Font.mediumSystemFont(9), note.color);
-  body.addSpacer();
+
+  widget.addSpacer();
+  const foot = widget.addStack();
+  foot.layoutHorizontally();
+  if (leftover) addText(foot, `${leftover.label} ${leftover.text}`, Font.mediumSystemFont(9), PALETTE.dim());
+  foot.addSpacer();
+  const note = sideNote(view);
+  if (note) addText(foot, note.text, Font.mediumSystemFont(9), note.color);
 }
 
-// 主畫面・中（參數 B）：5 小時和每週大數字，聊天合成一條彩色比例條
+// 主畫面・中（參數 B）：兩個大數字，下面一條比例條合併前 3 名和「其他」，再一行圖例
 function buildMediumB(widget, view, now) {
-  widget.backgroundColor = PALETTE.bg();
-  widget.setPadding(12, 14, 12, 14);
-  addHeader(widget, "Claude 用量", statusLine(view, now), statusColor(view));
-  widget.addSpacer(4);
-  const row = widget.addStack();
-  row.layoutHorizontally();
-  row.topAlignContent();
-  addBigNumber(row, view.fiveHour, "5 小時", 26, false);
-  row.addSpacer(22);
-  addBigNumber(row, view.sevenDay, "每週", 26, true);
-  row.addSpacer();
+  const size = widgetSize();
+  const width = size.width - 28;
+  mediumFrame(widget, view, now);
+  widget.addSpacer(3);
+  addBigNumbers(widget, view, size.medium >= 158 ? 30 : 26, 22);
   widget.addSpacer();
-  const items = itemsForBreakdown(view, view.chats, 3, false);
-  if (items) {
-    const img = widget.addImage(ratioBarImage(items, 292, 8));
-    img.imageSize = new Size(292, 8);
-    img.cornerRadius = 4;
-    widget.addSpacer(4);
-    addLegend(widget, items, 6);
+
+  const { rows, other } = view.chats;
+  const items = rows.map((r, i) => ({ ...r, color: chatColor(i) }));
+  if (other) items.push({ ...other, label: rows.length ? "其他" : other.label, other: true, color: chatColor(-1) });
+  if (items.length) {
+    addText(widget, CHAT_TITLE, Font.semiboldSystemFont(9), PALETTE.dim());
     widget.addSpacer(2);
-    const chatsShown = view.chats && view.chats.hasData;
-    addText(widget, chatsShown ? "今天各聊天吃掉的週額度（估計）" : items.title, Font.systemFont(9), PALETTE.dim());
-  } else {
-    const note = mediumSideNote(view);
-    if (note) addText(widget, note.text, Font.mediumSystemFont(10), note.color);
+    addRatioBar(widget, items, width, 8);
+    widget.addSpacer(3);
+    addLegend(widget, items, width);
+    return;
   }
+  if (view.chatEnabled) {
+    addText(widget, "今天還沒有聊天用量紀錄", Font.systemFont(10), PALETTE.dim());
+    widget.addSpacer(3);
+  }
+  const note = sideNote(view);
+  if (note) addText(widget, note.text, Font.mediumSystemFont(10), note.color);
 }
 
 function whereFooterText(view) {
@@ -2030,77 +2071,85 @@ function buildMediumWhere(widget, view, now) {
   addText(widget, whereFooterText(view), Font.mediumSystemFont(10), PALETTE.dim());
 }
 
-// 主畫面・大：上面 B 的大數字，下面 A 的聊天額度長條，再加趨勢、每日用量、額度
+// 主畫面・大：B 的大數字、近 5 小時趨勢、A 的聊天長條、近 7 天每日用量、使用量額度。
+// 以 4.7 吋（321×324）排滿，螢幕較大時把多出來的高度分給圖表和間距。
 function buildLarge(widget, view, now) {
-  const W = 288;
-  widget.backgroundColor = PALETTE.bg();
-  widget.setPadding(16, 16, 14, 16);
-  addHeader(widget, "Claude 用量", statusLine(view, now), statusColor(view));
-  widget.addSpacer(8);
+  const size = widgetSize();
+  const width = size.width - 32;
+  const { rows, leftover } = chatRows(view.chats);
+  // 聊天長條不滿三條時空出來的高度，平分給趨勢圖和每日長條
+  const unused = rows.length ? (CHAT_TOP - rows.length) * 23 : view.chatEnabled ? 36 : 70;
+  const spare = size.large - 324;
+  const gap = 7 + Math.floor(spare * 0.1);
+  const title = (parent, text) => addText(parent, text, Font.semiboldSystemFont(10), PALETTE.dim());
+  const titleRow = (left, right, color) => {
+    const row = widget.addStack();
+    row.size = new Size(width, 0);
+    row.layoutHorizontally();
+    title(row, left);
+    row.addSpacer();
+    if (right) addText(row, right, Font.semiboldSystemFont(10), color);
+  };
 
-  const row = widget.addStack();
-  row.layoutHorizontally();
-  row.topAlignContent();
-  addBigNumber(row, view.fiveHour, "5 小時", 28, false);
-  row.addSpacer(26);
-  addBigNumber(row, view.sevenDay, "每週", 28, true);
-  row.addSpacer();
+  widget.backgroundColor = PALETTE.bg();
+  widget.setPadding(12, 16, 12, 16);
+  addHeader(widget, "Claude 用量", statusLine(view, now), statusColor(view));
+  widget.addSpacer(gap);
+
+  const row = addBigNumbers(widget, view, 28, 16);
   const pace = view.sevenDay && view.sevenDay.pace;
   if (pace) {
-    const pc = row.addStack();
-    pc.layoutVertically();
-    addText(pc, "本週節奏", Font.semiboldSystemFont(10), PALETTE.dim());
-    addText(pc, `節奏${pace.label}`, Font.semiboldSystemFont(12), levelColor(pace.level));
+    const col = row.addStack();
+    col.layoutVertically();
+    title(col, "本週");
+    addText(col, `節奏${pace.label}`, Font.semiboldSystemFont(11), levelColor(pace.level));
   }
 
-  widget.addSpacer(8);
-  addText(widget, "近 5 小時趨勢", Font.semiboldSystemFont(10), PALETTE.dim());
-  widget.addSpacer(3);
-  const img = sparkImage(view.samples5h, now, FIVE_HOURS, W, 22,
-    IMAGE_COLORS[view.fiveHour ? view.fiveHour.level : "none"]);
-  if (img) {
-    const el = widget.addImage(img);
-    el.imageSize = new Size(W, 22);
-  } else {
-    addText(widget, "累積資料中…（每次更新會記錄一筆）", Font.systemFont(10), PALETTE.dim());
-  }
+  widget.addSpacer(gap);
+  title(widget, "近 5 小時趨勢");
+  widget.addSpacer(2);
+  addTrend(widget, view, now, width, 22 + Math.round(spare * 0.3 + unused / 2));
 
-  // 今天各聊天吃掉多少週額度；沒有的話顯示 claude.ai 的分類
-  const items = view.chats && view.chats.hasData
-    ? itemsForBreakdown(view, view.chats, 3, true)
-    : itemsForBreakdown({ models: view.models, daily: null }, null, 3, true);
-  if (items) {
-    widget.addSpacer(8);
-    addText(widget, items.title, Font.semiboldSystemFont(10), PALETTE.dim());
+  if (rows.length) {
+    widget.addSpacer(gap);
+    titleRow(CHAT_TITLE, leftover ? `其他 ${leftover.text}` : "", PALETTE.dim());
     widget.addSpacer(3);
-    addItemRows(widget, items, W, 3);
+    addChatRows(widget, rows, width, 4);
+  } else if (view.chatEnabled) {
+    widget.addSpacer(gap);
+    title(widget, CHAT_TITLE);
+    addText(widget, "今天還沒有紀錄，每週用量上漲後才會出現", Font.systemFont(10), PALETTE.dim());
   }
 
   const d = view.daily;
-  widget.addSpacer(8);
-  const dh = widget.addStack();
-  dh.layoutHorizontally();
-  addText(dh, "每日用量（佔每週額度）", Font.semiboldSystemFont(10), PALETTE.dim());
-  dh.addSpacer();
-  const sum = [fmtToday(d), isNum(d.avg) ? `日均 ${d.avg}%` : ""].filter(Boolean).join("・");
-  if (sum) addText(dh, sum, Font.semiboldSystemFont(10), PALETTE.accent());
+  widget.addSpacer(gap);
+  titleRow("每日用量（佔每週額度）",
+    [fmtToday(d), isNum(d.avg) ? `日均 ${d.avg}%` : ""].filter(Boolean).join("・"), PALETTE.accent());
   widget.addSpacer(2);
-  addDailyBars(widget, d, Math.floor(W / 7), items ? 18 : 28, !items);
-  if (d.periodsText && !items) {
+  addDailyBars(widget, d, Math.floor(width / 7), 18 + Math.round(spare * 0.25 + unused / 2), true);
+  if (d.periodsText && !rows.length) {
     widget.addSpacer(3);
     addText(widget, `時段　${d.periodsText}`, Font.mediumSystemFont(10), PALETTE.dim());
   }
 
-  widget.addSpacer(6);
-  const ex = widget.addStack();
-  ex.layoutHorizontally();
-  addText(ex, "使用量額度", Font.semiboldSystemFont(10), PALETTE.dim());
-  ex.addSpacer();
+  widget.addSpacer(5);
+  const extra = widget.addStack();
+  extra.size = new Size(width, 0);
+  extra.layoutHorizontally();
+  extra.centerAlignContent();
+  title(extra, "使用量額度");
   if (view.extraText) {
-    const pct = isNum(view.extra.percent) ? `（${view.extra.percent}%）` : "";
-    addText(ex, `${view.extraText}${pct}`, Font.mediumSystemFont(10), levelColor(view.extraLevel));
+    const hasPct = isNum(view.extra.percent);
+    if (hasPct) {
+      extra.addSpacer(8);
+      addBar(extra, view.extra.percent, 60, 4, levelColor(view.extraLevel));
+    }
+    extra.addSpacer();
+    addText(extra, `${view.extraText}${hasPct ? `（${view.extra.percent}%）` : ""}`, Font.mediumSystemFont(10),
+      levelColor(view.extraLevel));
   } else {
-    addText(ex, "未開啟", Font.mediumSystemFont(10), PALETTE.dim());
+    extra.addSpacer();
+    addText(extra, "未開啟", Font.mediumSystemFont(10), PALETTE.dim());
   }
   widget.addSpacer();
 }
@@ -2221,11 +2270,12 @@ async function showAlert(title, message, actions) {
   return await a.present();
 }
 
-async function previewWidget(state, error, presetFamily) {
+async function previewWidget(state, error, settings) {
   const options = [
     ["主畫面・小", "small", "presentSmall"],
     ["主畫面・中", "medium", "presentMedium"],
     ["主畫面・大", "large", "presentLarge"],
+    ["主畫面・中（參數「B」）", "medium", "presentMedium", "B"],
     ["鎖定畫面・圓環", "accessoryCircular", "presentAccessoryCircular"],
     ["鎖定畫面・長條", "accessoryRectangular", "presentAccessoryRectangular"],
     ["鎖定畫面・單行", "accessoryInline", "presentAccessoryInline"],
@@ -2233,18 +2283,16 @@ async function previewWidget(state, error, presetFamily) {
     ["用量去向・小（參數「明細」）", "small", "presentSmall", "明細"],
     ["用量去向・鎖定畫面長條", "accessoryRectangular", "presentAccessoryRectangular", "明細"]
   ];
-  let idx = options.findIndex((o) => o[1] === presetFamily);
-  if (idx < 0) {
-    const a = new Alert();
-    a.title = "預覽哪一種？";
-    for (const [label] of options) a.addAction(label);
-    a.addCancelAction("取消");
-    idx = await a.present();
-  }
+  const a = new Alert();
+  a.title = "預覽哪一種？";
+  for (const [label] of options) a.addAction(label);
+  a.addCancelAction("取消");
+  const idx = await a.present();
   if (idx < 0 || idx >= options.length) return;
   const now = Date.now();
   const [, family, method, param] = options[idx];
-  const widget = buildWidget(buildView(state, now, error), family, param || args.widgetParameter, now, state.usage);
+  const view = buildView(state, now, error, settings);
+  const widget = buildWidget(view, family, param || args.widgetParameter, now, state.usage);
   if (typeof widget[method] === "function") await widget[method]();
 }
 
@@ -2335,8 +2383,9 @@ async function settingsMenu(settings) {
   const s = cleanSettings(settings);
   for (;;) {
     const a = new Alert();
-    a.title = "通知設定";
-    a.message = "點選項目可以切換；設定只存在這支手機。「估算各聊天用量」會在用量有漲時多抓一次聊天清單。";
+    a.title = "設定";
+    a.message = "點選項目可以切換；設定只存在這支手機。\n" +
+      "「估算各聊天用量」會在每週用量上漲時多抓一次聊天清單，關掉會清除已記錄的聊天名稱。";
     a.addAction(`重置提醒：${resetChoiceLabel(s.resetMinPct)}`);
     a.addAction(`高用量提醒：${s.alertPct ? `${s.alertPct}%` : "關閉"}`);
     a.addAction(`每週用量也提醒：${s.notifyWeekly ? "開" : "關"}`);
@@ -2457,6 +2506,18 @@ function detailRows(table, view, settings, now, handlers) {
     where.isHeader = true;
     where.addText("用量花在哪");
     table.addRow(where);
+    if (view.chatEnabled) {
+      const lines = view.chats.ranked.slice(0, 8).map((r) => `${r.text}　${r.label}`);
+      const listed = view.chats.ranked.slice(0, 8).reduce((sum, r) => sum + r.pct, 0);
+      const rest = view.chats.total - listed;
+      if (rest >= 0.05) lines.push(`${fmtShare(rest)}　${CHAT_OTHER_LABEL}`);
+      addInfo(
+        "今天各聊天吃掉的週額度（估計）",
+        lines.length ? lines.join("\n") : "今天還沒有紀錄，每週用量上漲後才會出現",
+        null,
+        46 + 18 * Math.max(1, lines.length)
+      );
+    }
     if (d.hasData) {
       const busiest = d.busiest ? `\n最多的一天：${d.busiest.isToday ? "今天" : `週${d.busiest.label}`} +${d.busiest.pct}%` : "";
       addInfo(
@@ -2517,7 +2578,7 @@ function detailRows(table, view, settings, now, handlers) {
   action("🌐 打開 claude.ai 用量頁", handlers.openPage);
   action("👀 預覽小工具", handlers.preview);
   action("📋 複製欄位結構（回報用）", handlers.copyShape);
-  action(`🔔 通知設定（高用量 ${settings.alertPct ? `${settings.alertPct}%` : "關"}）`, handlers.settings);
+  action(`⚙️ 設定：通知、聊天估算（高用量 ${settings.alertPct ? `${settings.alertPct}%` : "關"}）`, handlers.settings);
   action("🔑 重設登入資料", handlers.reset, PALETTE.red());
 
   const foot = new UITableRow();
@@ -2536,7 +2597,7 @@ async function showDetail(initial) {
   const handlers = {};
   const render = () => {
     const now = Date.now();
-    detailRows(table, buildView(state, now, error), settings, now, handlers);
+    detailRows(table, buildView(state, now, error, settings), settings, now, handlers);
     table.reload();
   };
   handlers.refresh = async () => {
@@ -2559,9 +2620,10 @@ async function showDetail(initial) {
       "內容是 claude.ai 用量回應的欄位名稱、數字和日期；名字、信箱、ID 之類的文字已經遮掉，也不含 sessionKey。\n\n貼出去之前可以先貼到備忘錄看一眼。"
     );
   };
-  handlers.preview = () => previewWidget(state, error);
+  handlers.preview = () => previewWidget(state, error, settings);
   handlers.settings = async () => {
     settings = await settingsMenu(settings);
+    if (!settings.chatBreakdown) state = forgetChats(state);
     // 設定改了馬上套用（例如關掉重置提醒時取消已預約的通知）
     await applyNotifications(state, settings, Date.now(), error);
     saveState(state);
@@ -2591,8 +2653,8 @@ async function showDetail(initial) {
 // 進入點
 
 async function runWidget(now) {
-  const { state, error } = await refresh(now);
-  const view = buildView(state, now, error);
+  const { state, settings, error } = await refresh(now);
+  const view = buildView(state, now, error, settings);
   Script.setWidget(buildWidget(view, config.widgetFamily, args.widgetParameter, now, state.usage));
 }
 
@@ -2606,8 +2668,8 @@ async function runApp() {
 
 // 從「捷徑」或 Siri 執行：輸出文字摘要，可以接著做自動化。
 async function runShortcut(now) {
-  const { state, error } = await refresh(now);
-  const view = buildView(state, now, error);
+  const { state, settings, error } = await refresh(now);
+  const view = buildView(state, now, error, settings);
   Script.setShortcutOutput(summaryText(view, now));
   if (config.runsWithSiri) {
     const widget = buildWidget(view, "medium", args.widgetParameter, now, state.usage);
@@ -2646,8 +2708,9 @@ const __api = {
   parseIsoTime, parseTime, parseWindow, parseExtra, normalizeUsage, pickOrganization, levelFor,
   currentWindow, sameWindow, recordSample, predictExhaust, paceFor, taipeiParts, fmtClock, fmtWhen,
   fmtDuration, fmtDurationShort, fmtCountdown, fmtAgo, fmtMoney, predictionText, predictionShort,
-  extraText, parseParam, parseMode, parseStyle, parseChatList, weeklyDelta, chatEntry, recordChatUsage,
-  chatBreakdown, cleanChatLog, maskValue, describeShape, usageDeltas, dailyBreakdown, windowLabel, nextRefreshAt, cleanSettings, sanitizeState, planNotifications,
+  extraText, parseParam, parseMode, parseStyle, parseChatList, weeklyDelta, chatEntries, recordChatUsage,
+  chatBreakdown, cleanChatLog, fmtShare, maskValue, describeShape, usageDeltas, dailyBreakdown, windowLabel,
+  nextRefreshAt, cleanSettings, sanitizeState, planNotifications,
   applySuccess, buildView, statusLine, summaryText, demoState, sparkImage, ringImage,
   apiGet, fetchUsage, refresh, applyNotifications, buildWidget, loadState, saveState,
   loadSettings, saveSettings, resetCredentials, setupWizard, settingsMenu, showDetail, main,
