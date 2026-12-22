@@ -1197,8 +1197,13 @@ async function fetchChatList(orgId, sessionKey) {
 // 每週用量有漲時才去抓聊天清單；設定關掉時連舊紀錄（含聊天名稱）一起清掉。
 async function updateChatUsage(state, prev, settings, orgId, sessionKey, now) {
   if (!settings.chatBreakdown) return forgetChats(state);
-  const rose = weeklyDelta(prev.week, state.usage.sevenDay, now) > 0;
-  return recordChatUsage(state, prev, rose ? await fetchChatList(orgId, sessionKey) : null, now);
+  try {
+    const rose = weeklyDelta(prev.week, state.usage.sevenDay, now) > 0;
+    return recordChatUsage(state, prev, rose ? await fetchChatList(orgId, sessionKey) : null, now);
+  } catch (e) {
+    // 估算只是附加資訊，出任何錯都不能影響已經抓到的用量
+    return state;
+  }
 }
 
 function forgetChats(state) {
