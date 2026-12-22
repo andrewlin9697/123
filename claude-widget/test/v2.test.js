@@ -118,8 +118,9 @@ test("通知設定：重置提醒門檻與關閉後取消已預約的通知", ()
 
 test("通知設定：高用量門檻、關閉、每週不提醒", () => {
   const usage = { fiveHour: { percent: 85, resetAt: NOW + HOUR }, sevenDay: { percent: 95, resetAt: NOW + DAY } };
-  assert.equal(api.planNotifications({}, usage, NOW, { alertPct: 90 }).immediate.length, 1);
-  assert.equal(api.planNotifications({}, usage, NOW, { alertPct: 0 }).immediate.length, 0);
+  // 這裡只測高用量提醒，所以把「用太快提早提醒」關掉
+  assert.equal(api.planNotifications({}, usage, NOW, { alertPct: 90, notifyPace: false }).immediate.length, 1);
+  assert.equal(api.planNotifications({}, usage, NOW, { alertPct: 0, notifyPace: false }).immediate.length, 0);
   const noWeekly = api.planNotifications({}, usage, NOW, { notifyWeekly: false });
   assert.deepEqual([...noWeekly.immediate.map((n) => n.id)], ["claude-usage-tw.high.fiveHour"]);
 });
